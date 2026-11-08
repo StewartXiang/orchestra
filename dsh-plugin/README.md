@@ -19,7 +19,7 @@ The bundle contributes:
 
 | Row | Package | Purpose |
 |---|---|---|
-| `orchestra` | `dsh-orchestra` | The `orchestra` tool, plus a system-prompt section |
+| `orchestra` | `dsh-orchestra` | The `orchestra` tool, the `orchestra_questions` queue tool, and a system-prompt section |
 
 Dependencies (`yaml`, `ajv`) are installed inside this directory; the plugin
 imports nothing from the DSH installation so a profile install needs no peer
@@ -58,7 +58,7 @@ aborting the tool call cancels and disposes every running child.
 | `dynamic` | `for_each` expands the input list into per-item child runs rendered with `{{ item.* }}`; bounded by `maxParallel`, `maxItems`, `onItemFailure`, aggregated at `aggregateOutput`. |
 | `loop` | Body stages run in order until `condition` is false or `maxIterations` is reached; `onMaxReached` decides fail vs continue. Body conditions/dependencies are owned by the loop. |
 | `reviewGate` | Review child → route each `issue` by `owner` through `routing` → run `retest` stages → re-review, up to `maxIterations`. |
-| `approval` | Asks the session's user-question service (Approve / Reject) with the stage message and `contextFields`; timeout follows `onTimeout`. When no interactive answerer is available (headless host, or a pipeline invoked by a delegated child) the gate applies `onTimeout` instead of blocking forever. `approvals: "auto"` skips the question entirely. |
+| `approval` | Three tiers: (1) the **main conversation decides first** — a `fork` judge inherits the root Session's completed turns and may `approve`/`reject`, otherwise `undecided`; (2) undecided gates enter a **per-Session question queue** and ask on the main agent's page (native question card, answered in order, new questions keep appending); (3) a delegated caller with no own answerer wakes the main agent with the question, answerable through the `orchestra_questions` tool. Waiting holds no concurrency slot, so unrelated stages and agents keep running; only the gate's dependents wait. Timeout and unavailability follow `onTimeout`. `approvals: "auto"` skips all of it. |
 | `retry` / `timeouts.startToClose` | Per-attempt retries with fixed/linear/exponential backoff and a per-child deadline that aborts and disposes the child. |
 | `onFailure` | `fail` (default) aborts the run; `continue` records the failure and lets dependents run; `compensate` also triggers compensation. |
 | `spec.pipeline.compensation` | Reverse/parallel Saga actions, each a compensation child prompt; records every action's outcome. |
@@ -80,8 +80,12 @@ The bundle row's `config` (see `cordis.patch.yml`):
 | `backoffInitialMs` / `backoffMaxMs` / `backoffCoefficient` | `2000` / `60000` / `2` | Default retry backoff. |
 | `maxInputChars` | `12000` | Cap on input JSON placed in one stage prompt. |
 | `maxStateChars` | `60000` | Cap on the state returned by the tool (larger states are summarized per key). |
-| `approvals` | `ask` | `ask` prompts the user; `auto` approves gates unattended. |
+| `approvals` | `ask` | `ask` runs the judge + question queue; `auto` approves gates unattended. |
 | `approvalTimeoutMs` | `3600000` | Default approval wait when the stage omits `timeout`. |
+| `approvalJudge` | `main` | `main` asks the main conversation to decide a gate first; `off` skips straight to the question queue. |
+| `judgeProvider` | `fork` | Subagent backend for the judge: `fork` inherits the root Session's completed turns (falls back to `spawn`). |
+| `judgeTimeoutMs` | `60000` | Judge deadline; a timeout or failure counts as `undecided`. |
+| `maxQueuedQuestions` | `16` | Unanswered approval questions allowed per Session before new gates fail. |
 
 ## What is intentionally not carried over
 
@@ -130,6 +134,25 @@ src/prompt.js         stage prompt composition
 src/child.js          one activation attempt, limits, retries, timeout
 src/runtime.js        scheduler, stage kinds, approvals, compensation, result
 ```
+
+## Approval questions
+
+Approval stages never start by bothering a human. The main conversation gets
+first refusal through a judge child, and only an `undecided` verdict produces a
+question. Questions are serialized per Session and answerable in two ways:
+
+- the native question card on the main agent's page (Approve / Reject), or
+- the `orchestra_questions` tool:
+
+```json
+{"action": "list"}
+{"action": "answer", "id": "1a2b3c4d", "decision": "approve", "reason": "already authorized"}
+```
+
+The queue is in memory and belongs to the running Host; a restart clears it and
+the affected gates settle through `onTimeout`. The judge inherits only
+**completed** turns (DSH fork semantics), so an approval requested by the very
+instruction that started the pipeline normally reaches the human.
 
 ## Examples
 

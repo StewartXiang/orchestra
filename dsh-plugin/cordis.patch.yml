@@ -8,3 +8,6 @@
         maxConcurrency: 4
         maxTotalAgents: 64
         approvals: ask
+        approvalJudge: main
+        judgeProvider: fork
+        maxQueuedQuestions: 16

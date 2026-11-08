@@ -13,6 +13,8 @@ import { randomUUID } from 'node:crypto'
 import { ChildError, createLimiter, linkSignal, runChild } from './child.js'
 import { evaluate } from './expr.js'
 import { getPath, setPath } from './jsonpath.js'
+import { judgeApproval } from './judge.js'
+import { QuestionQueue, rootAgentOf, sessionIdOf } from './questions.js'
 import { buildApprovalMessage, buildCompensationPrompt, buildStagePrompt, boundJson } from './prompt.js'
 import { renderDeep } from './template.js'
 import { outputPathOf, seconds } from './validate.js'
@@ -44,6 +46,10 @@ const DEFAULTS = {
   maxStateChars: 60000,
   approvals: 'ask',
   approvalTimeoutMs: 3600000,
+  approvalJudge: 'main',
+  judgeProvider: 'fork',
+  judgeTimeoutMs: 60000,
+  maxQueuedQuestions: 16,
 }
 
 /**
@@ -66,6 +72,8 @@ export async function runPipeline(options) {
   const config = { ...DEFAULTS, ...(options.config ?? {}) }
   const params = withParameterDefaults(validation.spec.parameters ?? [], options.params ?? {})
   const schemas = options.schemas ?? new Map()
+  const rootAgent = rootAgentOf(ctx, parent)
+  const queue = options.queue ?? new QuestionQueue({ ctx, maxQueued: config.maxQueuedQuestions })
 
   const runId = randomUUID()
   const startedAt = Date.now()
@@ -504,57 +512,81 @@ export async function runPipeline(options) {
   async function executeApproval(stage) {
     const approval = stage.approval
     const message = buildApprovalMessage(stage, state)
-    let approved = false
-    let decidedBy = 'config'
+    const timeoutMs = seconds(approval.timeout) !== undefined ? seconds(approval.timeout) * 1000 : config.approvalTimeoutMs
+    const policy = approval.onTimeout ?? 'reject'
+    const context = approvalContext(approval)
+    /** @type {{approved: boolean, decidedBy: string, reason?: string, id?: string}} */
+    let decision
+
     if (config.approvals === 'auto') {
-      approved = true
+      decision = { approved: true, decidedBy: 'config' }
     } else {
-      const userQuestions = ctx.get?.('userQuestions')
-      if (userQuestions === undefined) {
-        throw new StageError(`stage ${JSON.stringify(stage.name)} needs human approval, but this DSH runtime has no user-question answerer; set the plugin's approvals mode to "auto" to run unattended`, { code: 'APPROVAL_UNAVAILABLE' })
-      }
-      if (parent === undefined) throw new StageError(`stage ${JSON.stringify(stage.name)} needs human approval but there is no calling agent`, { code: 'APPROVAL_UNAVAILABLE' })
-      const timeoutMs = seconds(approval.timeout) !== undefined ? seconds(approval.timeout) * 1000 : config.approvalTimeoutMs
-      const policy = approval.onTimeout ?? 'reject'
-      try {
-        const outcome = await userQuestions.askTimed(
-          {
-            agent: parent,
-            questions: [
-              {
-                id: 'orchestra-approval',
-                header: `Orchestra · ${stage.name}`,
-                question: message,
-                options: [
-                  { label: 'Approve', description: 'Continue the pipeline past this gate.' },
-                  { label: 'Reject', description: 'Stop the pipeline at this gate.' },
-                ],
-              },
-            ],
-            signal: controller.signal,
-          },
-          callId,
-          timeoutMs,
-        )
-        if (outcome.pending === true) {
-          approved = policy === 'approve'
-          decidedBy = `timeout:${policy}`
+      if (config.approvalJudge !== 'off') {
+        const judged = await judgeApproval({
+          ctx,
+          config,
+          caller: parent,
+          cwd,
+          pipeline: validation.name,
+          stage: stage.name,
+          message,
+          context,
+          params,
+          signal: controller.signal,
+          logger,
+        })
+        if (judged.decision === 'approve' || judged.decision === 'reject') {
+          decision = {
+            approved: judged.decision === 'approve',
+            decidedBy: `main-agent:${judged.provider ?? 'judge'}`,
+            reason: judged.reason,
+          }
         } else {
-          const answer = outcome.answers?.find((item) => item.id === 'orchestra-approval')
-          const selected = String(answer?.selected?.[0] ?? answer?.custom ?? '').toLowerCase()
-          approved = selected.includes('approve') || selected.includes('yes')
-          decidedBy = selected || 'no answer'
+          logger?.info?.(`orchestra: main agent left ${stage.name} undecided (${judged.reason}); queueing for the user`)
         }
-      } catch (error) {
-        // No interactive answerer (headless host, or a delegated caller) is a
-        // gate that cannot ask: apply onTimeout instead of failing outright.
-        approved = policy === 'approve'
-        decidedBy = `unavailable:${policy}`
-        logger?.warn?.(`orchestra: approval for ${stage.name} could not ask a human (${error instanceof Error ? error.message : String(error)}); applying onTimeout=${policy}`)
+      }
+      if (decision === undefined) {
+        if (parent === undefined) throw new StageError(`stage ${JSON.stringify(stage.name)} needs an approval decision but there is no calling agent`, { code: 'APPROVAL_UNAVAILABLE' })
+        decision = await queue.ask({
+          sessionId: sessionIdOf(rootAgent) ?? 'session',
+          root: rootAgent,
+          caller: parent,
+          callId,
+          pipeline: validation.name,
+          stage: stage.name,
+          message,
+          context,
+          timeoutMs,
+          onTimeout: policy,
+          signal: controller.signal,
+        })
       }
     }
-    if (!approved) throw new StageError(`stage ${JSON.stringify(stage.name)} was rejected at its approval gate (${decidedBy})`, { code: 'APPROVAL_REJECTED' })
-    return { value: { approved: true, by: decidedBy } }
+
+    if (!decision.approved) {
+      throw new StageError(
+        `stage ${JSON.stringify(stage.name)} was rejected at its approval gate (${decision.decidedBy}${decision.reason === undefined ? '' : `: ${decision.reason}`})`,
+        { code: 'APPROVAL_REJECTED' },
+      )
+    }
+    return { value: { approved: true, by: decision.decidedBy }, decidedBy: decision.decidedBy, reason: decision.reason, questionId: decision.id }
+  }
+
+  /**
+   * Render the approval's `contextFields` from the current state.
+   * @param {Record<string, any>} approval
+   */
+  function approvalContext(approval) {
+    const fields = approval.contextFields ?? []
+    if (fields.length === 0) return undefined
+    /** @type {Record<string, unknown>} */
+    const context = {}
+    for (const path of fields) context[path] = getPath(state, path)
+    try {
+      return JSON.stringify(context)
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -585,7 +617,7 @@ export async function runPipeline(options) {
       let extra = {}
       if (stage.approval !== undefined) {
         result = await executeApproval(stage)
-        extra = { kind: 'approval' }
+        extra = { kind: 'approval', decidedBy: result.decidedBy, decisionReason: result.reason, questionId: result.questionId }
       } else if (stage.dynamic !== undefined) {
         const dynamic = await executeDynamic(stage)
         const path = stage.dynamic.aggregateOutput ?? outputPathOf(stage)
@@ -848,6 +880,9 @@ export function buildResult(options) {
       outputPath: record.outputPath,
       durationMs: record.durationMs,
       reason: record.reason,
+      decidedBy: record.decidedBy,
+      decisionReason: record.decisionReason,
+      questionId: record.questionId,
       error: record.error,
       items: record.items?.map((item) => ({ name: item.name, status: item.status, agent: item.agent })),
     }))

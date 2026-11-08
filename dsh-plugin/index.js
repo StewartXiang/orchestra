@@ -14,6 +14,7 @@
 
 import { dirname, resolve as resolvePath } from 'node:path'
 import { parsePipelineFile, parsePipelineText } from './src/parse.js'
+import { QuestionQueue, rootAgentOf, sessionIdOf } from './src/questions.js'
 import { runPipeline } from './src/runtime.js'
 import { resolveStageSchemas, validatePipeline } from './src/validate.js'
 
@@ -34,6 +35,10 @@ const DEFAULTS = {
   maxStateChars: 60000,
   approvals: 'ask',
   approvalTimeoutMs: 3600000,
+  approvalJudge: 'main',
+  judgeProvider: 'fork',
+  judgeTimeoutMs: 60000,
+  maxQueuedQuestions: 16,
 }
 
 const DESCRIPTION = `Run a declared multi-agent pipeline (Agent Orchestra YAML) by delegating each stage to a DSH subagent. Use this when the user asks to run, validate, or dry-run an orchestra pipeline, or when work is a DAG of stages that must hand results to each other and each deserve its own agent. For one or two independent delegations, use the subagent tool instead.
@@ -134,6 +139,10 @@ export function normalizeConfig(raw) {
   integerField('backoffMaxMs', 0)
   if (typeof config.backoffCoefficient !== 'number' || config.backoffCoefficient < 1) problems.push('backoffCoefficient must be a number >= 1')
   if (!['ask', 'auto'].includes(config.approvals)) problems.push('approvals must be "ask" or "auto"')
+  if (!['main', 'off'].includes(config.approvalJudge)) problems.push('approvalJudge must be "main" or "off"')
+  stringField('judgeProvider')
+  integerField('judgeTimeoutMs', 1000)
+  integerField('maxQueuedQuestions', 1, 200)
   if (problems.length > 0) throw new Error(`dsh-orchestra configuration is invalid: ${problems.join('; ')}`)
   return config
 }
@@ -156,6 +165,7 @@ export function renderRun(value) {
       who,
       stage.attempts !== undefined && stage.attempts > 1 ? `${stage.attempts} attempts` : undefined,
       stage.iterations !== undefined ? `${stage.iterations} iteration${stage.iterations === 1 ? '' : 's'}` : undefined,
+      stage.decidedBy === undefined ? undefined : `by ${stage.decidedBy}`,
       stage.reason,
       stage.error,
     ].filter(Boolean)
@@ -273,6 +283,25 @@ export function pruneUndefined(value) {
 }
 
 /**
+ * Render the question queue for the model.
+ * @param {Record<string, any>} value
+ */
+export function renderQuestions(value) {
+  const lines = []
+  if (value.action === 'answer') lines.push(value.accepted === true ? 'answer accepted' : `answer rejected${value.reason === undefined ? '' : `: ${value.reason}`}`)
+  const open = (value.questions ?? []).filter((question) => question.status !== 'settled')
+  const done = (value.questions ?? []).filter((question) => question.status === 'settled')
+  lines.push(`${open.length} pending, ${done.length} recently settled`)
+  for (const question of open) {
+    lines.push(`  • ${question.id} · ${question.pipeline}/${question.stage} · ${question.status}\n    ${question.message}`)
+  }
+  for (const question of done.slice(-5)) {
+    lines.push(`  ✓ ${question.id} · ${question.pipeline}/${question.stage} · ${question.decision ?? 'settled'}${question.decidedBy === undefined ? '' : ` by ${question.decidedBy}`}${question.reason === undefined ? '' : ` — ${question.reason}`}`)
+  }
+  return lines.join('\n')
+}
+
+/**
  * Mount the Orchestra tool.
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {Record<string, any>} rawConfig
@@ -288,6 +317,8 @@ export function apply(ctx, rawConfig) {
       text: `Use the ${name} tool for declarative multi-agent pipelines: author or read an Agent Orchestra YAML document, then run it so each stage is its own subagent with dependency-ordered data flow. Prefer a dry run (\`dryRun: true\`) to validate a new or edited pipeline before spending subagents on it. Do not use it for a single delegation — the subagent tool is cheaper.`,
     })
 
+    const queue = new QuestionQueue({ ctx, maxQueued: config.maxQueuedQuestions })
+    const questionsToolName = `${name}_questions`
     const disposeTool = ctx.tools.register({
       name,
       description: DESCRIPTION,
@@ -334,6 +365,7 @@ export function apply(ctx, rawConfig) {
           signal: exec.signal,
           callId: exec.callId,
           logger: ctx.logger,
+          queue,
           onStage: (event) => ctx.logger?.info?.(`orchestra: ${event.name}${event.message === undefined ? '' : ` — ${event.message}`}`),
         })
         return pruneUndefined({
@@ -361,9 +393,68 @@ export function apply(ctx, rawConfig) {
       presentResult: () => ({ card: 'generic' }),
     })
 
+    const disposeQuestions = ctx.tools.register({
+      name: questionsToolName,
+      description: `Inspect or answer approval questions that an Orchestra pipeline queued for this session's main conversation. Questions are queued, not blocking: unrelated pipeline stages keep running. Use \`list\` to see pending questions and \`answer\` with a question id and decision.`,
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'answer'], description: 'List pending questions, or answer one by id.' },
+          id: { type: 'string', description: 'Question id from a list result or from the main-agent notification.' },
+          decision: { type: 'string', enum: ['approve', 'reject'], description: 'Decision for `answer`.' },
+          reason: { type: 'string', description: 'Optional one-line reason recorded with the decision.' },
+        },
+        required: ['action'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            kind: { type: 'string', const: 'questions' },
+            action: { type: 'string' },
+            questions: { type: 'array', items: {} },
+            accepted: { type: 'boolean' },
+            reason: { type: 'string' },
+          },
+          required: ['kind', 'action', 'questions'],
+        },
+        render: (_args, value) => [{ type: 'text', text: renderQuestions(value) }],
+      },
+      async execute(args, exec) {
+        if (args === null || typeof args !== 'object') throw new Error('arguments must be an object')
+        const record = /** @type {Record<string, any>} */ (args)
+        if (record.action !== 'list' && record.action !== 'answer') throw new Error('action must be "list" or "answer"')
+        const agent = exec.agent
+        if (agent === undefined) throw new Error(`${questionsToolName} requires a calling agent`)
+        const root = rootAgentOf(ctx, agent)
+        const sessionId = sessionIdOf(root) ?? 'session'
+        if (record.action === 'list') {
+          return { kind: 'questions', action: 'list', questions: queue.list(sessionId), accepted: false }
+        }
+        if (typeof record.id !== 'string' || record.id === '') throw new Error('`id` is required for answer')
+        if (record.decision !== 'approve' && record.decision !== 'reject') throw new Error('`decision` must be "approve" or "reject"')
+        const outcome = queue.answer(sessionId, record.id, record.decision === 'approve', {
+          by: 'main-agent',
+          ...(record.reason === undefined ? {} : { reason: record.reason }),
+        })
+        return {
+          kind: 'questions',
+          action: 'answer',
+          questions: queue.list(sessionId),
+          accepted: outcome.accepted === true,
+          ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+        }
+      },
+      presentCall: () => ({ card: 'generic', title: questionsToolName }),
+      presentResult: () => ({ card: 'generic' }),
+    })
+
     return () => {
       disposePrompt()
       disposeTool()
+      disposeQuestions()
+      queue.close()
     }
   })
 }

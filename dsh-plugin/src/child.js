@@ -156,7 +156,7 @@ export async function runChild(options) {
   const portable = schema === undefined ? null : toSubagentSchema(schema)
   const outputSchema = schema !== undefined && supportsSchema && portable !== null ? portable : undefined
   const controller = new AbortController()
-  const unlink = linkSignal(request.signal, controller)
+  const unlink = linkSignal(request.signal ?? new AbortController().signal, controller)
 
   const agentOptions = {}
   if (request.agent?.provider !== undefined) agentOptions.provider = request.agent.provider

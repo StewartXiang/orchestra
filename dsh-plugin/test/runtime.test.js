@@ -41,6 +41,7 @@ async function run(stages, handler, options = {}) {
     signal: controller.signal,
     callId: 'call-1',
     logger: ctx.logger,
+    queue: options.queue,
   })
   return { result, subagents, validation }
 }
@@ -398,4 +399,75 @@ test('a value violating the declared schema fails the stage', async () => {
   assert.equal(result.status, 'Failed')
   assert.match(result.error, /violates its output schema/)
   assert.equal(result.stages[0].status, 'Failed')
+})
+
+test('an approval gate is first judged by the main conversation', async () => {
+  const { result } = await run(
+    `      - name: deploy-gate
+        approval:
+          approvers: ["ou_user"]
+          message: "Deploy to production?"
+          onTimeout: reject
+`,
+    ({ label }) => {
+      assert.match(label, /orchestra-judge\/demo\/deploy-gate/)
+      return { structured: { decision: 'approve', reason: 'user pre-approved the deploy' } }
+    },
+    { config: { approvals: 'ask', approvalJudge: 'main' } },
+  )
+  assert.equal(result.status, 'Succeeded')
+  const gate = result.stages.find((stage) => stage.name === 'deploy-gate')
+  assert.equal(gate.kind, 'approval')
+  assert.match(gate.decidedBy, /^main-agent/)
+  assert.match(gate.decisionReason, /pre-approved/)
+})
+
+test('an undecided gate is queued for the user instead of blocking other stages', async () => {
+  let asked
+  const queue = {
+    async ask(question) {
+      asked = question
+      return { approved: true, decidedBy: 'user', reason: 'approved from the queue', id: 'q-1' }
+    },
+  }
+  const { result } = await run(
+    `      - name: gate
+        approval:
+          approvers: ["ou_user"]
+          message: "Proceed?"
+      - name: independent
+        agent: alpha
+        output: "$.independent"
+`,
+    ({ label }) => {
+      if (label.includes('orchestra-judge')) return { structured: { decision: 'undecided', reason: 'no authorization found' } }
+      return 'done'
+    },
+    { config: { approvals: 'ask', approvalJudge: 'main' }, queue },
+  )
+  assert.equal(result.status, 'Succeeded')
+  const gate = result.stages.find((stage) => stage.name === 'gate')
+  assert.equal(gate.decidedBy, 'user')
+  assert.equal(gate.questionId, 'q-1')
+  assert.match(asked.message, /Proceed\?/)
+  assert.equal(asked.onTimeout, 'reject')
+  assert.equal(result.stages.find((stage) => stage.name === 'independent').status, 'Succeeded')
+  assert.equal(result.state.independent, 'done')
+})
+
+test('a judge rejection fails the gate without asking', async () => {
+  let asked = false
+  const queue = { async ask() { asked = true; return { approved: true, decidedBy: 'user' } } }
+  const { result } = await run(
+    `      - name: gate
+        approval:
+          approvers: ["ou_user"]
+          message: "Delete production data?"
+`,
+    () => ({ structured: { decision: 'reject', reason: 'the user explicitly forbade deletions' } }),
+    { config: { approvals: 'ask', approvalJudge: 'main' }, queue },
+  )
+  assert.equal(result.status, 'Failed')
+  assert.match(result.error, /rejected at its approval gate/)
+  assert.equal(asked, false)
 })
