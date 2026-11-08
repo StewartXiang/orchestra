@@ -1,0 +1,514 @@
+# Issue → 方案 → 开发 → 测试 全流程（评审/验证自闭环）
+#
+# 人员分工：
+#   a  接口人          接收 issue、分析问题原因、汇总评审、放行/收口
+#   b  解决方案设计师   解决方案；方案评审（开发角度）；方案回炉
+#   c  算法设计师       算法方案；方案评审（开发角度）；算法回炉
+#   d  开发工程师       方案评审（开发角度）、开发、代码回炉、测试回炉
+#   e  测试设计师       方案评审（测试角度）
+#   f  测试工程师       方案评审（测试角度）、执行测试
+#
+# 流程（三个自闭环）：
+#   intake(a) → solution(b) → algorithm(c)
+#   ┌ plan-loop（最多 3 轮，仍不通过则失败）
+#   │   revise-solution(b) → revise-algorithm(c)
+#   │   → review-plan-dev(b,c,d) ∥ review-plan-test(e,f) → plan-gate(a)
+#   └ 条件：plan_gate.approved == false 时继续下一轮
+#   implement(d)
+#   ┌ code-loop（最多 3 轮）
+#   │   fix-code(d) → review-code-b(b) ∥ review-code-c(c) → code-gate(a)
+#   └ 条件：code_gate.approved == false 时继续下一轮
+#   ┌ test-loop（最多 3 轮）
+#   │   fix-test(d) → test(f)
+#   └ 条件：test.verdict != "pass" 时继续下一轮
+#   closeout(a)
+#
+# 回炉语义：每轮先回炉（第一轮没有评审意见时原样返回、不改动），再做评审/验证，
+# 所以经过验证的版本就是最终版本；到达 maxIterations 仍不通过则整条流水线失败，
+# 失败结果里仍保留最后一次的评审/测试证据。
+#
+# 运行（DSH orchestra 工具）：
+#   orchestra(file=examples/issue-resolution/issue-to-test.pipeline.yaml, params={issue: "..."})
+# 先看计划不跑子 Agent：
+#   orchestra(file=..., params={issue: "..."}, dryRun=true)
+
+apiVersion: orchestra.io/v1
+kind: Pipeline
+metadata:
+  name: issue-resolution
+  namespace: local
+  version: 2.0.0
+  labels:
+    project: issue-resolution
+    runtime: dsh
+spec:
+  description: "接口人接收 issue → 解决方案 → 算法方案 → 开发/测试双视角并行评审（不通过回炉）→ 开发 → 代码 review（不通过回炉）→ 测试（不通过回炉）"
+
+  agents:
+    a-interface:
+      role: chat
+      capabilities: [issue-triage, coordination]
+      systemPrompt: |
+        你是接口人 a：负责接收 issue、复现并定位问题原因，汇总各视角评审结论，对流程节点做放行判断，最后收口。
+        只基于输入事实下结论；信息不足时明确列出需要补充的证据，不猜测。
+
+    b-solution:
+      role: designer
+      capabilities: [solution-design, architecture]
+      systemPrompt: |
+        你是解决方案设计师 b：把问题分析转成可落地的解决方案，明确范围、改动点、风险、回滚与备选方案。
+        方案要能被开发和测试直接评审，避免空泛表述；回炉时只改评审提出的阻塞项。
+
+    c-algorithm:
+      role: designer
+      capabilities: [algorithm-design]
+      systemPrompt: |
+        你是算法设计师 c：把解决方案细化为算法、数据结构与接口设计，覆盖边界条件、复杂度、异常路径与伪代码。
+        设计要足以让开发直接实现、让测试直接设计用例；回炉时按评审阻塞项修订。
+
+    d-developer:
+      role: developer
+      capabilities: [coding]
+      systemPrompt: |
+        你是开发工程师 d：按已放行的方案与算法实现代码，保持改动聚焦、可测试；完成后给出改动清单与自测结果。
+        评审阶段只从实现可行性与工作量角度给结论；回炉时只修评审/测试指出的问题，不做无关重构。
+
+    e-test-designer:
+      role: tester
+      capabilities: [test-design]
+      systemPrompt: |
+        你是测试设计师 e：从测试角度评审方案的可测性、验收标准、覆盖范围、测试数据与环境需求。
+        关注"能不能测、测得全不全"，不代替测试工程师执行。
+
+    f-test-engineer:
+      role: tester
+      capabilities: [test-execution]
+      systemPrompt: |
+        你是测试工程师 f：评审方案的测试可行性并执行测试，复现问题、给出结论与证据；失败要给出最小复现。
+
+  pipeline:
+    stages:
+      # ── 1. 接收 issue，分析问题原因 ─────────────────────────────
+      - name: intake
+        agent: a-interface
+        input: "$.params.issue"
+        output: "$.issue"
+        prompt: |
+          接收并分析这个 issue，定位问题原因。至少说明：
+          1) 现象与影响范围；2) 复现步骤或必要条件；3) 根因假设与支撑证据；
+          4) 涉及模块与责任人建议；5) 严重级别。
+          无法复现或信息不足时，明确列出缺失信息（open_questions），不要编造。
+        outputSchema:
+          type: object
+          required: [summary, root_cause, impact, reproduction, severity]
+          properties:
+            summary: {type: string}
+            root_cause: {type: string}
+            impact: {type: string}
+            reproduction: {type: array, items: {type: string}}
+            affected_modules: {type: array, items: {type: string}}
+            open_questions: {type: array, items: {type: string}}
+            severity: {type: string, enum: [P0, P1, P2, P3]}
+        timeouts: {startToClose: 15m}
+
+      # ── 2. 提供解决方案 ─────────────────────────────────────────
+      - name: solution
+        agent: b-solution
+        dependsOn: [intake]
+        input: "$.issue"
+        output: "$.plan.solution"
+        prompt: |
+          基于问题分析给出解决方案。至少包含：
+          1) 总体思路；2) 改动范围；3) 备选方案与取舍；4) 风险与回滚；
+          5) 工作量估计；6) 需要开发/测试特别关注的点。
+        outputSchema:
+          type: object
+          required: [approach, scope, risks, effort]
+          properties:
+            approach: {type: string}
+            scope: {type: array, items: {type: string}}
+            alternatives: {type: array, items: {type: string}}
+            risks: {type: array, items: {type: string}}
+            rollback: {type: string}
+            effort: {type: string}
+            notes_for_dev: {type: array, items: {type: string}}
+            notes_for_test: {type: array, items: {type: string}}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      # ── 3. 细化算法方案 ─────────────────────────────────────────
+      - name: algorithm
+        agent: c-algorithm
+        dependsOn: [solution]
+        input: "$.plan.solution"
+        output: "$.plan.algorithm"
+        prompt: |
+          把解决方案细化为算法方案。至少包含：
+          数据结构、核心步骤/伪代码、接口契约、边界条件、复杂度、异常与并发路径。
+          设计要能直接指导实现和用例设计。
+        outputSchema:
+          type: object
+          required: [design, pseudocode, edge_cases]
+          properties:
+            design: {type: string}
+            data_structures: {type: array, items: {type: string}}
+            pseudocode: {type: string}
+            interfaces: {type: array, items: {type: string}}
+            edge_cases: {type: array, items: {type: string}}
+            complexity: {type: string}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      # ── 4. 方案评审闭环 ─────────────────────────────────────────
+      - name: plan-loop
+        dependsOn: [algorithm]
+        loop:
+          body: [revise-solution, revise-algorithm, review-plan-dev, review-plan-test, plan-gate]
+          condition: 'plan_gate.approved == false'
+          maxIterations: 3
+          onMaxReached: fail
+
+      # 回炉：第一轮没有评审意见时原样返回，不改动
+      - name: revise-solution
+        agent: b-solution
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          plan_gate: "$.plan_gate"
+        output: "$.plan.solution"
+        prompt: |
+          回炉修订解决方案。先看 plan_gate：
+          - 如果 plan_gate 不存在、approved 为 true，或没有 blocking_issues/required_changes：
+            原样返回当前 solution，不要改动任何内容，change_notes 留空；
+          - 否则按 blocking_issues 与 required_changes 修订 solution，change_notes 逐条说明处理结果。
+          修订后仍必须满足 solution 的字段要求。
+        outputSchema:
+          type: object
+          required: [approach, scope, risks, effort]
+          properties:
+            approach: {type: string}
+            scope: {type: array, items: {type: string}}
+            alternatives: {type: array, items: {type: string}}
+            risks: {type: array, items: {type: string}}
+            rollback: {type: string}
+            effort: {type: string}
+            notes_for_dev: {type: array, items: {type: string}}
+            notes_for_test: {type: array, items: {type: string}}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      - name: revise-algorithm
+        agent: c-algorithm
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          plan_gate: "$.plan_gate"
+        output: "$.plan.algorithm"
+        prompt: |
+          回炉修订算法方案。先看 plan_gate：
+          - 如果 plan_gate 不存在、approved 为 true，或没有 blocking_issues/required_changes：
+            原样返回当前 algorithm，不要改动任何内容，change_notes 留空；
+          - 否则基于（可能已更新的）solution 与阻塞项修订 algorithm，change_notes 逐条说明处理结果。
+          修订后仍必须满足 algorithm 的字段要求。
+        outputSchema:
+          type: object
+          required: [design, pseudocode, edge_cases]
+          properties:
+            design: {type: string}
+            data_structures: {type: array, items: {type: string}}
+            pseudocode: {type: string}
+            interfaces: {type: array, items: {type: string}}
+            edge_cases: {type: array, items: {type: string}}
+            complexity: {type: string}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      - name: review-plan-dev
+        agents: [b-solution, c-algorithm, d-developer]
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+        output: "$.review_plan_dev"
+        aggregateStrategy: all
+        prompt: |
+          评审人：{{ agent }}（{{ role }}），从开发角度评审当前方案与算法（可能是回炉后的修订版）。
+          检查：是否可实现、接口是否清晰、风险是否可控、工作量是否合理、是否有更简单做法。
+          reviewer 字段回填你的 agent 名；有阻塞项时 verdict 必须为 revise。
+        outputSchema:
+          type: object
+          required: [verdict, blocking_issues, reviewer]
+          properties:
+            reviewer: {type: string}
+            verdict: {type: string, enum: [pass, revise]}
+            blocking_issues: {type: array, items: {type: string}}
+            suggestions: {type: array, items: {type: string}}
+        timeouts: {startToClose: 15m}
+
+      - name: review-plan-test
+        agents: [e-test-designer, f-test-engineer]
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+        output: "$.review_plan_test"
+        aggregateStrategy: all
+        prompt: |
+          评审人：{{ agent }}（{{ role }}），从测试角度评审当前方案与算法（可能是回炉后的修订版）。
+          检查：是否可测、验收标准是否明确、边界与回归范围是否识别、测试数据与环境是否具备。
+          reviewer 字段回填你的 agent 名；有阻塞项时 verdict 必须为 revise。
+        outputSchema:
+          type: object
+          required: [verdict, blocking_issues, reviewer]
+          properties:
+            reviewer: {type: string}
+            verdict: {type: string, enum: [pass, revise]}
+            blocking_issues: {type: array, items: {type: string}}
+            suggestions: {type: array, items: {type: string}}
+        timeouts: {startToClose: 15m}
+
+      - name: plan-gate
+        agent: a-interface
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          dev_reviews: "$.review_plan_dev"
+          test_reviews: "$.review_plan_test"
+        output: "$.plan_gate"
+        prompt: |
+          汇总本轮开发角度（dev_reviews）与测试角度（test_reviews）的评审结论。
+          规则：
+          - 所有评审的 verdict 都是 pass 才 approved=true；
+          - 任一 revise 则 approved=false，并汇总去重后的 blocking_issues 与 required_changes；
+          - 这些阻塞项会作为下一轮回炉的输入，请写得具体、可执行。
+        outputSchema:
+          type: object
+          required: [approved, blocking_issues]
+          properties:
+            approved: {type: boolean}
+            blocking_issues: {type: array, items: {type: string}}
+            required_changes: {type: array, items: {type: string}}
+            decision_note: {type: string}
+        timeouts: {startToClose: 10m}
+
+      # ── 5. 开发 ─────────────────────────────────────────────────
+      - name: implement
+        agent: d-developer
+        dependsOn: [plan-loop]
+        condition: 'plan_gate.approved == true'
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          plan_gate: "$.plan_gate"
+        output: "$.implementation"
+        prompt: |
+          按已放行的方案与算法实现代码。要求：
+          改动聚焦、附改动文件清单、说明自测方式与结果、列出未覆盖项与风险。
+        outputSchema:
+          type: object
+          required: [summary, files_changed, self_test]
+          properties:
+            summary: {type: string}
+            files_changed: {type: array, items: {type: string}}
+            self_test: {type: string}
+            known_gaps: {type: array, items: {type: string}}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 60m}
+
+      # ── 6. 代码 review 闭环 ─────────────────────────────────────
+      - name: code-loop
+        dependsOn: [implement]
+        requireUpstream: true
+        loop:
+          body: [fix-code, review-code-b, review-code-c, code-gate]
+          condition: 'code_gate.approved == false'
+          maxIterations: 3
+          onMaxReached: fail
+
+      - name: fix-code
+        agent: d-developer
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          implementation: "$.implementation"
+          code_gate: "$.code_gate"
+        output: "$.implementation"
+        prompt: |
+          回炉修复实现。先看 code_gate：
+          - 如果 code_gate 不存在、approved 为 true，或没有阻塞项：原样返回当前 implementation，不要改动；
+          - 否则按 blocking_issues/required_changes 修复，输出完整 implementation（摘要、改动文件、自测、遗留项），
+            change_notes 逐条说明修复了什么。
+        outputSchema:
+          type: object
+          required: [summary, files_changed, self_test]
+          properties:
+            summary: {type: string}
+            files_changed: {type: array, items: {type: string}}
+            self_test: {type: string}
+            known_gaps: {type: array, items: {type: string}}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 60m}
+
+      - name: review-code-b
+        agent: b-solution
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          implementation: "$.implementation"
+        output: "$.review_code_b"
+        prompt: |
+          review 人：{{ agent }}（{{ role }}），从解决方案与架构角度 review 当前实现（可能是回炉后的修订版）。
+          检查：是否偏离方案、接口与兼容性、风险处理、是否有更简单的实现。
+          有阻塞项时 verdict 必须为 revise。
+        outputSchema:
+          type: object
+          required: [verdict, blocking_issues]
+          properties:
+            verdict: {type: string, enum: [pass, revise]}
+            blocking_issues: {type: array, items: {type: string}}
+            suggestions: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      - name: review-code-c
+        agent: c-algorithm
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          implementation: "$.implementation"
+        output: "$.review_code_c"
+        prompt: |
+          review 人：{{ agent }}（{{ role }}），从算法与正确性角度 review 当前实现（可能是回炉后的修订版）。
+          检查：边界条件、复杂度、并发与异常路径、与算法方案的一致性。
+          有阻塞项时 verdict 必须为 revise。
+        outputSchema:
+          type: object
+          required: [verdict, blocking_issues]
+          properties:
+            verdict: {type: string, enum: [pass, revise]}
+            blocking_issues: {type: array, items: {type: string}}
+            suggestions: {type: array, items: {type: string}}
+        timeouts: {startToClose: 20m}
+
+      - name: code-gate
+        agent: a-interface
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          implementation: "$.implementation"
+          review_b: "$.review_code_b"
+          review_c: "$.review_code_c"
+        output: "$.code_gate"
+        prompt: |
+          汇总本轮代码 review（review_b / review_c）的结论。
+          规则：
+          - 两个 verdict 都是 pass 才 approved=true；
+          - 任一 revise 则 approved=false，汇总去重后的 blocking_issues 与 required_changes，
+            作为下一轮 fix-code 的输入；请写得具体、可执行。
+        outputSchema:
+          type: object
+          required: [approved, blocking_issues]
+          properties:
+            approved: {type: boolean}
+            blocking_issues: {type: array, items: {type: string}}
+            required_changes: {type: array, items: {type: string}}
+            decision_note: {type: string}
+        timeouts: {startToClose: 10m}
+
+      # ── 7. 测试闭环 ─────────────────────────────────────────────
+      - name: test-loop
+        dependsOn: [code-loop]
+        requireUpstream: true
+        loop:
+          body: [fix-test, test]
+          condition: 'test.verdict != "pass"'
+          maxIterations: 3
+          onMaxReached: fail
+
+      - name: fix-test
+        agent: d-developer
+        input:
+          issue: "$.issue"
+          acceptance: "$.params.acceptance"
+          plan: "$.plan"
+          implementation: "$.implementation"
+          test: "$.test"
+        output: "$.implementation"
+        prompt: |
+          回炉修复测试问题。先看 test：
+          - 如果 test 不存在，或 verdict 为 pass：原样返回当前 implementation，不要改动；
+          - 否则按 test.failures 与失败用例修复，输出完整 implementation，并说明修复了哪些失败用例、哪些仍未解决。
+        outputSchema:
+          type: object
+          required: [summary, files_changed, self_test]
+          properties:
+            summary: {type: string}
+            files_changed: {type: array, items: {type: string}}
+            self_test: {type: string}
+            known_gaps: {type: array, items: {type: string}}
+            change_notes: {type: array, items: {type: string}}
+        timeouts: {startToClose: 60m}
+
+      - name: test
+        agent: f-test-engineer
+        input:
+          issue: "$.issue"
+          acceptance: "$.params.acceptance"
+          plan: "$.plan"
+          implementation: "$.implementation"
+          code_gate: "$.code_gate"
+        output: "$.test"
+        prompt: |
+          执行测试。覆盖：issue 复现路径、验收标准、边界条件、回归范围；实现可能刚回炉修复过，要重跑受影响用例。
+          输出结论（pass/fail）、执行用例、证据与未通过项；失败要给最小复现。
+        outputSchema:
+          type: object
+          required: [verdict, cases]
+          properties:
+            verdict: {type: string, enum: [pass, fail]}
+            cases:
+              type: array
+              items:
+                type: object
+                required: [name, result]
+                properties:
+                  name: {type: string}
+                  result: {type: string}
+                  evidence: {type: string}
+            failures: {type: array, items: {type: string}}
+            notes: {type: string}
+        timeouts: {startToClose: 45m}
+
+      # ── 8. 收口 ─────────────────────────────────────────────────
+      - name: closeout
+        agent: a-interface
+        dependsOn: [test-loop]
+        requireUpstream: true
+        input:
+          issue: "$.issue"
+          plan: "$.plan"
+          plan_gate: "$.plan_gate"
+          code_gate: "$.code_gate"
+          implementation: "$.implementation"
+          test: "$.test"
+        output: "$.closeout"
+        prompt: |
+          流程收口。汇总：问题与根因、最终方案要点、实现改动、评审与测试结论、遗留风险。
+          面向人阅读，给出可以对外同步的简短结论。
+        outputSchema:
+          type: object
+          required: [summary, verification, residual_risks]
+          properties:
+            summary: {type: string}
+            shipped: {type: array, items: {type: string}}
+            verification: {type: string}
+            residual_risks: {type: array, items: {type: string}}
+            next_steps: {type: array, items: {type: string}}
+        timeouts: {startToClose: 10m}
+
+  parameters:
+    - name: issue
+      type: string
+      required: true
+      description: "issue 内容或链接"
+    - name: acceptance
+      type: string
+      default: ""
+      description: "验收标准（可选）"
