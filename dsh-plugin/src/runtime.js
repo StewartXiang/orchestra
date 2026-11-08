@@ -407,6 +407,10 @@ export async function runPipeline(options) {
     if (stage.dynamic !== undefined) return writeStageOutput(stage, await executeDynamic(stage))
     if (stage.approval !== undefined) return executeApproval(stage)
     if (stage.reviewGate !== undefined) return writeStageOutput(stage, await executeReviewGate(stage))
+    if ((stage.agents ?? []).length > 0) {
+      const fanout = await executeFanout(stage)
+      return writeStageOutput(stage, fanout)
+    }
     const result = await executeSingle(stage)
     return writeStageOutput(stage, result)
   }

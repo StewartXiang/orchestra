@@ -56,7 +56,7 @@ aborting the tool call cancels and disposes every running child.
 | `agents: [...]` | Fan-out with `all` / `any` / `first` / `merge` / `vote` / `quorum` (+ `quorumThreshold`). |
 | `agentSelector` | Least-loaded deterministic match on role + capabilities. |
 | `dynamic` | `for_each` expands the input list into per-item child runs rendered with `{{ item.* }}`; bounded by `maxParallel`, `maxItems`, `onItemFailure`, aggregated at `aggregateOutput`. |
-| `loop` | Body stages run in order until `condition` is false or `maxIterations` is reached; `onMaxReached` decides fail vs continue. Body conditions/dependencies are owned by the loop. |
+| `loop` | Body stages run in order until `condition` is false or `maxIterations` is reached; `onMaxReached` decides fail vs continue. Body conditions/dependencies are owned by the loop. Bodies may fan out (`agents`) and may rewrite an earlier stage's output path — that is the sanctioned rework-by-rewrite pattern; the validator reports it as one advisory warning because loop bodies run sequentially. A rework-first body (`[rework, verify]`) keeps the final verified version authoritative. |
 | `reviewGate` | Review child → route each `issue` by `owner` through `routing` → run `retest` stages → re-review, up to `maxIterations`. |
 | `approval` | Three tiers: (1) the **main conversation decides first** — a `fork` judge inherits the root Session's completed turns and may `approve`/`reject`, otherwise `undecided`; (2) undecided gates enter a **per-Session question queue** and ask on the main agent's page (native question card, answered in order, new questions keep appending); (3) a delegated caller with no own answerer wakes the main agent with the question, answerable through the `orchestra_questions` tool. Waiting holds no concurrency slot, so unrelated stages and agents keep running; only the gate's dependents wait. Timeout and unavailability follow `onTimeout`. `approvals: "auto"` skips all of it. |
 | `retry` / `timeouts.startToClose` | Per-attempt retries with fixed/linear/exponential backoff and a per-child deadline that aborts and disposes the child. |
@@ -73,7 +73,7 @@ The bundle row's `config` (see `cordis.patch.yml`):
 | `toolName` | `orchestra` | Registered tool name. |
 | `subagentProvider` | `spawn` | Registered subagent backend used for stages. |
 | `maxConcurrency` | `4` | Concurrent child agents per run. |
-| `maxTotalAgents` | `64` | Child launches allowed per run. |
+| `maxTotalAgents` | `64` | Child launches allowed per run. A three-round review/test loop can launch roughly 40–50 children; raise this when a pipeline adds more loop bodies or higher caps. |
 | `maxStages` | `128` | Executable main-DAG stages allowed per run. |
 | `stageTimeoutMs` | `1800000` | Default per-child deadline (30 minutes, matching Orchestra's documented default). |
 | `maxAttempts` | `3` | Default retry attempts when a stage has no `retry`. |

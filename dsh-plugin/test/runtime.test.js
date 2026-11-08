@@ -471,3 +471,46 @@ test('a judge rejection fails the gate without asking', async () => {
   assert.match(result.error, /rejected at its approval gate/)
   assert.equal(asked, false)
 })
+
+test('a loop body can fan out across several agents', async () => {
+  const { result, subagents } = await run(
+    `      - name: setup
+        agent: alpha
+        output: "$.setup"
+      - name: review-loop
+        dependsOn: [setup]
+        loop:
+          body: [review]
+          condition: 'size(review) < 2'
+          maxIterations: 2
+      - name: review
+        agents: [alpha, beta]
+        output: "$.review"
+`,
+    ({ prompt }) => (prompt.includes('Agent: alpha') ? '{"a":1}' : '{"b":2}'),
+  )
+  assert.equal(result.status, 'Succeeded')
+  const loop = result.stages.find((stage) => stage.name === 'review-loop')
+  assert.equal(loop.iterations, 1)
+  assert.deepEqual(result.state.review, [{ a: 1 }, { b: 2 }])
+  assert.equal(subagents.activations.length, 3)
+})
+
+test('a loop that never clears fails at its iteration cap', async () => {
+  const { result } = await run(
+    `      - name: rework-loop
+        loop:
+          body: [check]
+          condition: 'check.ok == false'
+          maxIterations: 2
+          onMaxReached: fail
+      - name: check
+        agent: alpha
+        output: "$.check"
+`,
+    () => '{"ok":false}',
+  )
+  assert.equal(result.status, 'Failed')
+  assert.match(result.error, /maximum of 2 iterations/)
+  assert.equal(result.stages.find((stage) => stage.name === 'rework-loop').status, 'Failed')
+})

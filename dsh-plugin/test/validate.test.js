@@ -137,7 +137,9 @@ test('reviewGate + dynamic + loop stages validate as one stage each', async () =
   const { validation } = await prepare(yaml)
   assert.deepEqual(validation.errors, [])
   assert.deepEqual([...validation.bodyStages].sort(), ['check', 'fix-each'])
-  assert.equal(validation.waves.length, 2)
+  // The plan shows the main DAG only: the reviewGate and the loop are the two
+  // executable stages here, and they are independent.
+  assert.deepEqual(validation.waves, [['review', 'loop']])
 })
 
 test('every repository pipeline example validates', async () => {
@@ -154,4 +156,19 @@ test('every repository pipeline example validates', async () => {
     await resolveStageSchemas(validation, { baseDir: repoExamples })
     assert.deepEqual(validation.errors, [], `${file}: ${validation.errors.join('; ')}`)
   }
+})
+
+test('a loop body may rewrite a state path written earlier', async () => {
+  const yaml = `${BASE}      - {name: plan, agent: alpha, output: "$.plan"}
+      - name: rework
+        dependsOn: [plan]
+        loop:
+          body: [revise]
+          condition: 'gate.approved == false'
+          maxIterations: 2
+      - {name: revise, agent: alpha, output: "$.plan"}
+`
+  const { validation } = await prepare(yaml)
+  assert.deepEqual(validation.errors, [])
+  assert.match(validation.warnings.join('\n'), /loop-body stage/)
 })

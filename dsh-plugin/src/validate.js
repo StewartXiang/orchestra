@@ -129,11 +129,13 @@ export async function validatePipeline(document, options = {}) {
   if (cycle !== undefined) {
     errors.push(`dependency cycle detected among stages: ${cycle.join(', ')}`)
   }
-  result.order = order
-  result.waves = parallelWaves(stages)
+  // Loop/gate bodies are owned by their enclosing construct; the plan shows the
+  // main DAG only, with body stages listed separately.
+  result.order = order.filter((name) => !result.bodyStages.has(name))
+  result.waves = parallelWaves(stages.filter((stage) => !result.bodyStages.has(stage.name)))
 
   checkAgents(stages, stageMap, agents, errors, warnings)
-  checkDataFlow(stages, errors, warnings)
+  checkDataFlow(stages, errors, warnings, result.bodyStages)
   checkSecrets(stages, spec.secrets ?? [], errors)
   checkTimeouts(stages, errors)
   checkParameters(stages, spec.parameters ?? [], errors)
@@ -280,10 +282,16 @@ function checkAgents(stages, stageMap, agents, errors, warnings) {
   if (counts.concurrency > 0) warnings.push(`${counts.concurrency} agent(s) declare maxConcurrency, which is advisory here: parallelism follows the tool configuration`)
 }
 
-/** @param {Record<string, any>[]} stages @param {string[]} errors @param {string[]} warnings */
-function checkDataFlow(stages, errors, warnings) {
+/**
+ * @param {Record<string, any>[]} stages
+ * @param {string[]} errors
+ * @param {string[]} warnings
+ * @param {Set<string>} bodyStages stages executed inside a loop or review gate
+ */
+function checkDataFlow(stages, errors, warnings, bodyStages) {
   /** @type {Record<string, string>} */
   const declaredOutputs = {}
+  let loopRewrites = 0
   for (const stage of stages) {
     const path = outputPathOf(stage)
     const segments = parsePath(path)
@@ -293,11 +301,19 @@ function checkDataFlow(stages, errors, warnings) {
     }
     for (const [otherName, otherPath] of Object.entries(declaredOutputs)) {
       const otherSegments = parsePath(otherPath)
-      if (otherSegments !== null && pathsOverlap(segments, otherSegments)) {
-        errors.push(`stage ${JSON.stringify(stage.name)} output ${JSON.stringify(path)} conflicts with stage ${JSON.stringify(otherName)} output ${JSON.stringify(otherPath)}`)
+      if (otherSegments === null || !pathsOverlap(segments, otherSegments)) continue
+      // A loop body rewrites state on purpose: bodies run sequentially, so this
+      // is the sanctioned rework path rather than a concurrent clobber.
+      if (bodyStages.has(stage.name) || bodyStages.has(otherName)) {
+        loopRewrites += 1
+        continue
       }
+      errors.push(`stage ${JSON.stringify(stage.name)} output ${JSON.stringify(path)} conflicts with stage ${JSON.stringify(otherName)} output ${JSON.stringify(otherPath)}`)
     }
     declaredOutputs[stage.name] = path
+  }
+  if (loopRewrites > 0) {
+    warnings.push(`${loopRewrites} loop-body stage(s) rewrite a state path declared earlier; loop bodies run sequentially, so rework-by-rewrite is allowed`)
   }
   for (const stage of stages) {
     if (typeof stage.input !== 'string') continue
