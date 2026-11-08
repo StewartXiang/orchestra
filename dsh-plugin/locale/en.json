@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Orchestra pipelines",
+    "description": "Run declarative Agent Orchestra YAML pipelines where every stage is its own DSH subagent."
+  }
+}

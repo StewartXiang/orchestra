@@ -1,0 +1,33 @@
+# The smallest useful pipeline: two stages, one dependency, structured output.
+apiVersion: orchestra.io/v1
+kind: Pipeline
+metadata:
+  name: dsh-minimal
+  namespace: local
+spec:
+  agents:
+    worker:
+      role: developer
+  pipeline:
+    stages:
+      - name: plan
+        agent: worker
+        input: "$.params.task"
+        output: "$.plan"
+        outputSchema:
+          type: object
+          required: [steps]
+          properties:
+            steps:
+              type: array
+              items: {type: string}
+      - name: implement
+        agent: worker
+        dependsOn: [plan]
+        input: "$.plan.steps"
+        output: "$.implementation"
+        condition: 'size(plan.steps) > 0'
+  parameters:
+    - name: task
+      type: string
+      default: "describe the change"

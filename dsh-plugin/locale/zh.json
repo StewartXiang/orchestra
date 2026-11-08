@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Orchestra 流水线",
+    "description": "运行声明式 Agent Orchestra YAML 流水线，每个 Stage 由独立的 DSH 子 Agent 执行。"
+  }
+}

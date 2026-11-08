@@ -1,0 +1,16 @@
+ReviewIssue:
+  type: object
+  required: [id, owner]
+  properties:
+    id: {type: string}
+    owner: {type: string}
+    problem: {type: string}
+ReviewResult:
+  type: object
+  required: [verdict]
+  properties:
+    verdict: {type: string, enum: [pass, fail]}
+    issues:
+      type: array
+      items:
+        $ref: "#/ReviewIssue"

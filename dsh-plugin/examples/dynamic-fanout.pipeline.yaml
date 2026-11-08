@@ -1,0 +1,58 @@
+# Dynamic for_each expansion plus a fan-out with merge aggregation.
+apiVersion: orchestra.io/v1
+kind: Pipeline
+metadata:
+  name: dsh-dynamic-fanout
+  namespace: local
+spec:
+  agents:
+    planner: {role: developer, capabilities: [planning]}
+    worker: {role: developer, capabilities: [code]}
+    checker: {role: tester, capabilities: [test]}
+  pipeline:
+    stages:
+      - name: plan
+        agent: planner
+        input: "$.params.goal"
+        output: "$.plan"
+        outputSchema:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items:
+                type: object
+                required: [id, text]
+                properties:
+                  id: {type: string}
+                  text: {type: string}
+      - name: work-each
+        dependsOn: [plan]
+        dynamic:
+          generator: for_each
+          input: "$.plan.items"
+          maxParallel: 2
+          aggregateOutput: "$.work"
+          template:
+            name: "work-{{ item.id }}"
+            agent: worker
+            outputSchema:
+              type: object
+              required: [result]
+              properties:
+                result: {type: string}
+      - name: verify
+        agents: [checker, worker]
+        dependsOn: [work-each]
+        aggregateStrategy: merge
+        output: "$.verify"
+        outputSchema:
+          type: object
+          required: [ok]
+          properties:
+            ok: {type: boolean}
+  parameters:
+    - name: goal
+      type: string
+      default: "produce two tiny work items"

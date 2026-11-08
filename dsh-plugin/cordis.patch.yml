@@ -1,0 +1,10 @@
+# dsh-orchestra: run Agent Orchestra YAML pipelines on DSH subagents.
+- insert:
+    - id: orchestra
+      name: dsh-orchestra
+      config:
+        toolName: orchestra
+        subagentProvider: spawn
+        maxConcurrency: 4
+        maxTotalAgents: 64
+        approvals: ask
